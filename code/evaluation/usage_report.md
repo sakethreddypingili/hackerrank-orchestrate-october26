@@ -1,0 +1,12 @@
+# Usage Report
+- Final dataset run: 518 cases processed
+- Model provider: none (deterministic Python only — no external LLM calls)
+- Model name: thinkingmachines/inkling:free (runtime harness model, not invoked for predictions)
+- Model calls: 0
+- Input tokens: unavailable (no model input)
+- Output tokens: unavailable
+- Total tokens: 0
+- Average tokens per request: 0
+- Estimated total cost: $0.00
+- Per-request estimated cost: $0.00
+- Note: Implementation relies entirely on structured dataset parsing and deterministic rules. If LLM-based evidence extraction is added later, counts should be updated accordingly.

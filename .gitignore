@@ -1,0 +1,32 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches and environments
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# OS specific files
+.DS_Store
+Thumbs.db
+
+# Archives and build artifacts
+*.zip
+*.tar
+*.gz
+*.7z
+*.rar
+
+# Scratch and internal verification tools
+$JCODE_SCRATCH_DIR/
+verification/
+verification_ledger/
+
+# IDE files
+.vscode/
+.idea/
