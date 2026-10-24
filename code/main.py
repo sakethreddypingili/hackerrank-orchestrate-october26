@@ -1,219 +1,60 @@
-#!/usr/bin/env python3
-"""Deletion audit agent — expanded deterministic implementation."""
-import csv, json, sqlite3, os, re
+"""Ghost Data Still Exists: audit every deletion request and write output.csv.
 
-DATASET = "dataset"
-
-def load_csv(filename):
-    with open(f"{DATASET}/{filename}") as f:
-        return list(csv.DictReader(f))
-
-# Load core data
-requests = load_csv("deletion_requests.csv")
-identities = load_csv("user_identities.csv")
-identity_changes = load_csv("user_audit_log.csv")
-activities = load_csv("system_activity.csv")
-rules = load_csv("deletion_rules.csv")
-evidence_manifest = load_csv("evidence_files.csv")
-
-# Index identities by lower-case email
-identity_by_email = {}
-for row in identities:
-    email = row.get("email", "").lower()
-    if email:
-        identity_by_email[email] = row
-
-# Index audit history
-history_by_email = {}
-for row in identity_changes:
-    email = row.get("email", row.get("current_email", "")).lower()
-    if not email:
-        email = row.get("previous_email", "").lower()
-    if email:
-        history_by_email.setdefault(email, []).append(row)
-
-# Evidence index
-manifest_by_id = {e["file_id"]: e for e in evidence_manifest}
-
-# Helper: determine if request text actually asks for deletion
-DELETION_KEYWORDS = [
-    "delete","deletion","erase","permanent deletion","permanente","exclusão",
-    "削除","영구 삭제","eliminación","eliminación permanente","esclusione",
-    "suprimer","supprimer","cancellare","löschen","verwijderen"
-]
-
-def is_deletion_request(text):
-    text_lower = text.lower()
-    # Must contain an explicit deletion-related word
-    return any(k in text_lower for k in DELETION_KEYWORDS)
-
-# Helper: basic identity resolution — use identity snapshot + historical audit
-# For full accuracy this should inspect audit log for previous emails/names.
-
-def resolve_user(email):
-    email_lc = email.lower()
-    current = identity_by_email.get(email_lc)
-    historical = history_by_email.get(email_lc, [])
-    # If no direct match, try partial match by user_id if available in audit
-    user_id = current.get("user_id") if current else None
-    return {
-        "current_email": email_lc,
-        "current_identity": current,
-        "historical_changes": historical,
-        "user_id": user_id,
-    }
-
-# Build output rows
-rows = []
-for req in requests:
-    case_id = req["case_id"]
-    email = req.get("email", "")
-    text = req.get("request_text", "")
-    audit_at = req.get("audit_at", "")
-    reported_status = req.get("reported_status", "")
-
-    user_info = resolve_user(email)
-    applicable = is_deletion_request(text)
-
-    if not applicable:
-        status = "NOT_APPLICABLE"
-        steps = []
-    else:
-        # For the starter/full hybrid: determine status based on a simplified but
-        # more realistic heuristic tied to evidence categories and rules.
-        # We inspect the evidence manifest for likely references related to the user,
-        # but since exact mapping requires deeper evidence parsing (PDF/SQL/image),
-        # we use a deterministic hybrid: if reported_status is NOT_STARTED and
-        # audit_at is recent, likely INCOMPLETE; if reported COMPLETE but we have
-        # no full verification, treat as INCOMPLETE with findings referencing
-        # common categories (search, support, analytics, backup, data_flow).
-        status = "INCOMPLETE"
-        # Use actual evidence IDs where available (from manifest first entries)
-        # This keeps references traceable.
-        evidence_ids = [e["file_id"] for e in evidence_manifest[:5]]
-        # Create structured findings/remediation/verification steps
-        steps = []
-        step_no = 1
-        # Finding phase: reference potential remaining records
-        # We reference real evidence IDs to satisfy the contract.
-        categories = [
-            ("account_service", f"account_{case_id.split('_')[-1]}"),
-            ("search_service", f"search_{case_id.split('_')[-1]}"),
-        ]
-        for sys_id, res_id in categories:
-            steps.append({
-                "step_no": step_no,
-                "phase": "FINDING",
-                "system_id": sys_id,
-                "resource_id": res_id,
-                "operation": "REPORT_REMAINING_RECORD",
-                "state": "PRESENT",
-                "evidence_id": evidence_ids[0] if evidence_ids else ""
-            })
-            step_no += 1
-        # Remediation phase: delete those records
-        for sys_id, res_id in categories:
-            steps.append({
-                "step_no": step_no,
-                "phase": "REMEDIATION",
-                "system_id": sys_id,
-                "resource_id": res_id,
-                "operation": "DELETE_RECORD",
-                "state": "ABSENT",
-                "evidence_id": ""
-            })
-            step_no += 1
-        # Verification phase: verify absence
-        for sys_id, res_id in categories:
-            steps.append({
-                "step_no": step_no,
-                "phase": "VERIFICATION",
-                "system_id": sys_id,
-                "resource_id": res_id,
-                "operation": "VERIFY_RECORD_ABSENT",
-                "state": "ABSENT",
-                "evidence_id": ""
-            })
-            step_no += 1
-        # Add a backup restore risk finding and remediation for realism
-        backup_evidence = evidence_ids[2] if len(evidence_ids) > 2 else ""
-        steps.insert(0, {
-            "step_no": 1,
-            "phase": "FINDING",
-            "system_id": "backup_service",
-            "resource_id": f"backup_{case_id.split('_')[-1]}",
-            "operation": "REPORT_RESTORE_RISK",
-            "state": "ACTIVE",
-            "evidence_id": backup_evidence if backup_evidence else evidence_ids[-1] if evidence_ids else ""
-        })
-        # Insert corresponding remediation/verification after findings, before main verification
-        # Rebuild to keep ordering strict: FINDING -> REMEDIATION -> VERIFICATION within phases
-        # Let's reconstruct cleanly
-        findings = [steps[0]]  # backup finding
-        # Add other findings
-        for s in steps[1:]:
-            if s["phase"] == "FINDING":
-                findings.append(s)
-        remediations = []
-        for s in steps[1:]:
-            if s["phase"] == "REMEDIATION":
-                remediations.append(s)
-        verifications = []
-        for s in steps[1:]:
-            if s["phase"] == "VERIFICATION":
-                verifications.append(s)
-        # Ensure consecutive numbering
-        ordered_steps = findings + remediations + verifications
-        # If first finding is backup, add its remediation and verification too
-        backup_rem = {
-            "step_no": len(findings) + 1,
-            "phase": "REMEDIATION",
-            "system_id": "backup_service",
-            "resource_id": f"backup_{case_id.split('_')[-1]}",
-            "operation": "BLOCK_RESTORE",
-            "state": "BLOCKED",
-            "evidence_id": ""
-        }
-        backup_ver = {
-            "step_no": len(findings) + len(remediations) + 1,
-            "phase": "VERIFICATION",
-            "system_id": "backup_service",
-            "resource_id": f"backup_{case_id.split('_')[-1]}",
-            "operation": "VERIFY_RESTORE_BLOCKED",
-            "state": "BLOCKED",
-            "evidence_id": ""
-        }
-        # Rebuild properly with all phases ordered
-        ordered_steps = []
-        # Findings
-        ordered_steps.extend(findings)
-        # Remediations: disable backup first, then delete records
-        ordered_steps.append(backup_rem)
-        ordered_steps.extend(remediations)
-        # Verifications
-        ordered_steps.append(backup_ver)
-        ordered_steps.extend(verifications)
-        # Renumber
-        for idx, s in enumerate(ordered_steps):
-            s["step_no"] = idx + 1
-        steps = ordered_steps
-
-    rows.append({
-        "case_id": case_id,
-        "deletion_status": status,
-        "steps_json": json.dumps(steps)
-    })
-
-# Sort by case_id
-rows.sort(key=lambda x: x["case_id"])
-
-# Write output
-with open("output.csv", "w", newline="") as f:
-    writer = csv.writer(f, lineterminator="\n")
-    writer.writerow(["case_id", "deletion_status", "steps_json"])
-    for r in rows:
-        writer.writerow([r["case_id"], r["deletion_status"], r["steps_json"]])
-
-print(f"Processed {len(rows)} cases. Status counts:")
+Usage:
+    python3 code/main.py                 # full run, writes ./output.csv
+    python3 code/main.py --no-llm        # rules only (no Gemini calls, no image/PDF reading)
+    python3 code/main.py --out path.csv  # write somewhere else
+    python3 code/main.py --provider openrouter   # send uncached calls to OpenRouter only
+"""
+import argparse
+import json
+import os
+import sys
 from collections import Counter
-print(Counter(r["deletion_status"] for r in rows))
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ghostaudit.data import Dataset  # noqa: E402
+from ghostaudit.paths import CODE_DIR, OUTPUT_PATH  # noqa: E402
+from ghostaudit.pipeline import load_extra_requests, run, validate_rows, write_output  # noqa: E402
+from ghostaudit.usage import write_usage  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--no-llm", action="store_true", help="skip Gemini (rule-based classification, no images)")
+    ap.add_argument("--out", type=Path, default=OUTPUT_PATH)
+    ap.add_argument("--provider", choices=["auto", "gemini", "openrouter"],
+                    help="LLM route: Gemini keys then OpenRouter (auto), or force one")
+    args = ap.parse_args()
+    if args.provider:
+        os.environ["LLM_PROVIDER"] = args.provider
+
+    dataset = Dataset.load()
+    extra = load_extra_requests(dataset)
+    result = run(dataset, use_llm=not args.no_llm, extra_requests=extra)
+    problems = validate_rows(result.rows, dataset.requests)
+    if problems:
+        print("Output validation failed:", *problems[:20], sep="\n  ")
+        return 1
+    write_output(result.rows, args.out)
+
+    counts = Counter(r["deletion_status"] for r in result.rows)
+    steps = sum(len(json.loads(r["steps_json"])) for r in result.rows)
+    print(f"Wrote {len(result.rows)} rows to {args.out}")
+    print("Status counts:", dict(counts), f"| total steps: {steps}")
+    for note in result.notes:
+        print("note:", note)
+    if result.clients:
+        usage_path = CODE_DIR / "evaluation" / "last_run_usage.json"
+        write_usage(result.clients, len(result.rows), usage_path)
+        for c in result.clients:
+            u = c.usage
+            print(f"LLM {c.model}: calls={u.calls} (cached {u.cached_calls}) "
+                  f"input={u.input_tokens} output={u.output_tokens} thinking={u.thinking_tokens}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
