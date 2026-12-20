@@ -30,3 +30,10 @@ verification_ledger/
 # IDE files
 .vscode/
 .idea/
+
+# Archive ignores
+node_modules/
+.next/
+.env
+.env.local
+.env.*.local
